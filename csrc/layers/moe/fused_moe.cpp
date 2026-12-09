@@ -64,6 +64,13 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
             hidden_size,
             intermediate_size_per_partition,
             model_config->get_or<size_t>("moe_align_block_size", 16));
+        if (model_config->get_quant_scheme() == infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+            quant_runner_ = std::make_shared<QuantFusedMoeRunner>(
+                expert_placement.local_num_experts,
+                hidden_size,
+                intermediate_size_per_partition,
+                model_config->get_or<size_t>("moe_align_block_size", 16));
+        }
         runtime_borrowed_ = &runtime;
         dispatcher_->initialize(runtime, workspace_);
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
@@ -91,7 +98,9 @@ infinilm::runtime::Tensor FusedMoE::forward(infinilm::runtime::Runtime &runtime,
         throw std::invalid_argument("MoE inputs must belong to Runtime device");
     }
     auto dispatch_output = dispatcher_->dispatch(runtime, hidden_states, topk_output, workspace_);
-    auto combine_input = runner_->run(runtime, dispatch_output, weights, workspace_);
+    auto combine_input = quant_runner_
+                           ? quant_runner_->run(runtime, dispatch_output, weights, workspace_)
+                           : runner_->run(runtime, dispatch_output, weights, workspace_);
     return dispatcher_->combine(runtime, combine_input, workspace_);
 }
 

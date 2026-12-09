@@ -56,8 +56,22 @@ struct MoeWeights {
     infinilm::runtime::Tensor packed_b13{};
     infinilm::runtime::Tensor packed_b2{};
 
+    // W8A8 (int8 weight + per-token dynamic int8 activation) expert banks,
+    // same layout as the non-grouped DeepSeek-V4 expert bank.
+    infinilm::runtime::Tensor quant_w1;        // int8 [E, I, H]  (gate)
+    infinilm::runtime::Tensor quant_w1_scale;  // fp32 [E, I, 1]
+    infinilm::runtime::Tensor quant_w3;        // int8 [E, I, H]  (up)
+    infinilm::runtime::Tensor quant_w3_scale;  // fp32 [E, I, 1]
+    infinilm::runtime::Tensor quant_w2;        // int8 [E, H, I]  (down)
+    infinilm::runtime::Tensor quant_w2_scale;  // fp32 [E, H, 1]
+
+    bool has_quant_weights() const {
+        return quant_w1 && quant_w1_scale && quant_w3 && quant_w3_scale
+               && quant_w2 && quant_w2_scale;
+    }
+
     bool empty() const {
-        return !packed_w13 && !packed_w2;
+        return !packed_w13 && !packed_w2 && !has_quant_weights();
     }
 
     bool has_packed_dense_weights() const {
