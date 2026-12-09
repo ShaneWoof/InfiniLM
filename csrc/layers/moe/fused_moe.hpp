@@ -4,6 +4,7 @@
 #include "common/moe_types.hpp"
 #include "dispatcher/base_dispatcher.hpp"
 #include "runner/cuda_fused_moe_runner.hpp"
+#include "runner/quant_moe_runner.hpp"
 
 #include "../../config/model_config.hpp"
 #include "../../weights/weights.hpp"
@@ -26,6 +27,7 @@ private:
     infinilm::runtime::Runtime *runtime_borrowed_{nullptr}; // Borrowed; dispatcher retains legitimate shared owner.
     std::shared_ptr<BaseDispatcher> dispatcher_;
     std::shared_ptr<CudaFusedMoeRunner> runner_;
+    std::shared_ptr<QuantFusedMoeRunner> quant_runner_;
     mutable MoeWorkspace workspace_;
 };
 

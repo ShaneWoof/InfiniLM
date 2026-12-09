@@ -14,8 +14,14 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen3_moe_model_config(std
     if ("qwen3_moe" != model_type) {
         throw std::runtime_error("create_qwen3_moe_model_config: model_type is not qwen3_moe");
     }
-    if (model_config->get_quant_scheme() != infinilm::quantization::QuantScheme::NONE) {
-        throw std::invalid_argument("Qwen3MoE requires NONE quantization");
+    // Allow bf16 (NONE) and W8A8 int8 (compressed-tensors) quantization:
+    //   - Attention q/k/v/o use the int8 I8Gemm path
+    //   - MoE experts use int8 expert banks consumed by QuantFusedMoeRunner
+    const auto quant_scheme = model_config->get_quant_scheme();
+    if (quant_scheme != infinilm::quantization::QuantScheme::NONE
+        && quant_scheme != infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+        throw std::invalid_argument(
+            "Qwen3MoE supports only NONE or COMPRESSED_TENSOR_W8A8I8 quantization");
     }
     const auto &json = model_config->get_config_json();
     if ((json.contains("decoder_sparse_step") && model_config->get<int64_t>("decoder_sparse_step") != 1)
