@@ -239,6 +239,46 @@ class InferEngine(_infinilm.InferEngine):
         if isinstance(text_config, dict):
             text_config.setdefault("position_id_axes", self.position_id_axes)
 
+        # msmodelslim W8A8 checkpoint: config.json has no quantization_config; its
+        # metadata lives in quant_model_description.json. Synthesize compressed-tensors
+        # W8A8 geometry in memory (do not modify the checkpoint directory).
+        if (
+            "quantization_config" not in self.hf_config
+            and os.path.exists(os.path.join(model_path, "quant_model_description.json"))
+        ):
+            self.hf_config = {
+                **self.hf_config,
+                "quantization_config": {
+                    "quant_method": "compressed-tensors",
+                    "format": "int-quantized",
+                    "config_groups": {
+                        "group_0": {
+                            "targets": ["Linear"],
+                            "weights": {
+                                "num_bits": 8,
+                                "type": "int",
+                                "strategy": "channel",
+                                "symmetric": True,
+                                "dynamic": False,
+                            },
+                            "input_activations": {
+                                "num_bits": 8,
+                                "type": "int",
+                                "strategy": "token",
+                                "symmetric": True,
+                                "dynamic": True,
+                            },
+                        }
+                    },
+                    "ignore": [
+                        "lm_head",
+                        "model.embed_tokens",
+                        "re:.*mlp\.gate$",
+                        "re:.*norm$",
+                    ],
+                },
+            }
+
         if device is None:
             device = infinicore.device()
         if distributed_config is None:

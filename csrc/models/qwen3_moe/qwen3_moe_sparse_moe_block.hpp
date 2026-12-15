@@ -24,6 +24,9 @@ private:
     infinilm::runtime::Tensor forward_ascend(
         infinilm::runtime::Runtime &runtime,
         const infinilm::runtime::Tensor &hidden_states) const;
+    infinilm::runtime::Tensor forward_quantized_ascend(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &hidden_states) const;
 
     infinilm::runtime::Tensor forward_prefill(
         infinilm::runtime::Runtime &runtime,
@@ -37,6 +40,9 @@ private:
         const infinilm::runtime::Tensor &counts,
         const infinilm::layers::moe::MoeWeights &weights) const;
 
+    bool quantized_{false};
+    size_t tp_size_{1};
+    infinicclComm_t tp_comm_ = nullptr;
     std::string ascend_group_;
     infinicclComm_t ascend_comm_ = nullptr;
     int64_t ep_size_ = 1;
