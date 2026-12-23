@@ -348,6 +348,7 @@ def load_model_state_dict_by_file(
 
     model_type = model.hf_config.get("model_type", "")
     is_ernie = model_type == "ernie4_5_moe_vl"
+    is_modelslim = os.path.exists(os.path.join(model_path, "quant_model_description.json"))
     tie_word_embeddings = _declares_tied_embeddings(model.hf_config)
     model_keys = model.state_dict_keyname()
     model_key_set = set(model_keys)
@@ -409,9 +410,16 @@ def load_model_state_dict_by_file(
         )
     )
 
-    index_filenames = ["model.safetensors.index.json"]
+    index_filenames = [
+        "model.safetensors.index.json",
+        "quant_model_weight_w8a8.safetensors.index.json",
+        "quant_model_weights.safetensors.index.json",
+    ]
     if model_type == "deepseek_v4":
-        index_filenames.insert(0, "quant_model_weights.safetensors.index.json")
+        index_filenames = [
+            "quant_model_weights.safetensors.index.json",
+            "model.safetensors.index.json",
+        ]
     index_file_path = next(
         (
             os.path.join(model_path, filename)
@@ -624,6 +632,23 @@ def load_model_state_dict_by_file(
                     if not key.startswith("mtp.")
                 }
             embedding_key = "model.embed_tokens.weight"
+        if is_modelslim:
+            # msmodelslim auxiliary per-tensor metadata is not consumed by InfiniLM's
+            # compressed-tensors W8A8 path (dynamic per-token activation quantization
+            # uses int8 weight + weight_scale; weight_offset is all-zero for this
+            # symmetric checkpoint).
+            _modelslim_aux_suffixes = (
+                ".weight_offset",
+                ".input_scale",
+                ".input_offset",
+                ".quant_bias",
+                ".deq_scale",
+            )
+            model_param = {
+                key: tensor
+                for key, tensor in model_param.items()
+                if key in model_key_set and not key.endswith(_modelslim_aux_suffixes)
+            }
         if embedding_key in model_param:
             embed_tokens_torch_unscaled = model_param[embedding_key]
             if (

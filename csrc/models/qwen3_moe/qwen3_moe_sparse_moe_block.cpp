@@ -4,12 +4,18 @@
 #include "../../engine/distributed/communication_group.hpp"
 #include "../../execution/submit.hpp"
 #include "../../layers/mlp/fused_activation.hpp"
+#include <base/cast.h>
+#include <base/deepseek_v4_moe_grouped_matmul.h>
+#include <base/deepseek_v4_moe_init_routing_quant.h>
+#include <base/deepseek_v4_moe_token_unpermute.h>
 #include <base/fill.h>
 #include <base/moe_distribute_combine.h>
 #include <base/moe_distribute_dispatch.h>
 #include <base/moe_grouped_matmul.h>
+#include <base/per_channel_quant_i8.h>
 #include <hccl_comm_name.h>
 #include <algorithm>
+#include <cstdlib>
 
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "runtime/runtime.hpp"
@@ -28,7 +34,22 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
         experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
-        if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+        const bool is_w8a8 = model_config->get_quant_scheme()
+                == infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8
+            && std::getenv("INFINILM_W8A8_EXPERTS_BF16") == nullptr;
+        if (is_w8a8) {
+            if (runtime.device().type() != infinilm::runtime::Device::Type::kAscend) {
+                throw std::invalid_argument("Qwen3MoE W8A8 requires the Ascend backend");
+            }
+            if (ep_config.backend != layers::moe::EPBackend::Disabled) {
+                throw std::invalid_argument("Qwen3MoE W8A8 requires --moe-ep-backend=disabled");
+            }
+            quantized_ = true;
+            tp_size_ = static_cast<size_t>(rank_info.tp_size);
+            tp_comm_ = rank_info.comm;
+            expert_count_ = model_config->get<int64_t>("num_experts");
+            top_k_ = model_config->get<size_t>("num_experts_per_tok");
+        } else if (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
             && ep_config.backend != layers::moe::EPBackend::Disabled) {
             ep_size_ = ep_config.ep_size;
             ep_rank_ = ep_config.ep_rank;
@@ -62,6 +83,9 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
 
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
+    if (quantized_) {
+        return forward_quantized_ascend(runtime, hidden_states);
+    }
     gate_->validate_runtime(runtime, hidden_states, !ascend_group_.empty());
     if (!ascend_group_.empty()) {
         return forward_ascend(runtime, hidden_states);
@@ -93,6 +117,77 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         } catch (...) { std::terminate(); }
         throw;
     }
+}
+
+infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_quantized_ascend(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &hidden_states) const {
+    using namespace infinilm::runtime;
+    const auto shape = hidden_states->shape();
+    if (shape.size() != 3) {
+        throw std::invalid_argument("Ascend W8A8 Qwen3 MoE requires [batch, tokens, hidden]");
+    }
+    const size_t tokens = shape[0] * shape[1];
+    if (tokens == 0) return hidden_states;
+    const size_t hidden = shape[2];
+    if (hidden_states->dtype() != DataType::kBFloat16) {
+        throw std::invalid_argument("Ascend W8A8 Qwen3 MoE requires bfloat16 activations");
+    }
+    const auto flat = hidden_states->view({tokens, hidden});
+    auto [topk_weights, topk_ids] = gate_->forward_ascend(runtime, flat);
+    const auto dev = runtime.device().type();
+    const size_t topk = top_k_;
+    const size_t experts_count = static_cast<size_t>(expert_count_);
+    const size_t expanded = tokens * topk;
+
+    auto expanded_x = Tensor::empty(runtime, {expanded, hidden}, DataType::kInt8);
+    auto expanded_row_idx = Tensor::empty(runtime, {expanded}, DataType::kInt32);
+    auto expert_counts_i32 = Tensor::empty(runtime, {experts_count}, DataType::kInt32);
+    auto input_scale = Tensor::empty(runtime, {expanded}, DataType::kFloat32);
+    execution::submit<infini::ops::DeepseekV4MoeInitRoutingQuant>(
+        runtime, infini::ops::DeepseekV4MoeInitRoutingQuant::DefaultConfig(dev),
+        expanded_x, expanded_row_idx, expert_counts_i32, input_scale, flat, topk_ids);
+
+    auto group_list = Tensor::empty(runtime, {experts_count}, DataType::kInt64);
+    execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(dev), expert_counts_i32, group_list);
+
+    const auto qw = experts_->quant_weights(runtime);
+    const size_t local_i = qw.intermediate_size_per_partition;
+    auto gate_up = Tensor::empty(runtime, {expanded, 2 * local_i}, DataType::kBFloat16);
+    const auto grouped_cfg = infini::ops::DeepseekV4MoeGroupedMatmul::DefaultConfig(dev);
+    execution::submit<infini::ops::DeepseekV4MoeGroupedMatmul>(
+        runtime, grouped_cfg, gate_up, expanded_x, qw.w13_bank,
+        std::optional<Tensor>{qw.w13_scale_bank},
+        std::optional<Tensor>{input_scale}, group_list, int64_t{1});
+
+    auto activated = Tensor::empty(runtime, {expanded, local_i}, DataType::kBFloat16);
+    layers::mlp::packed_activation_into(runtime, activated, gate_up);
+
+    auto activated_i8 = Tensor::empty(runtime, {expanded, local_i}, DataType::kInt8);
+    auto activated_scale = Tensor::empty(runtime, {expanded, 1}, DataType::kFloat32);
+    execution::submit<infini::ops::PerChannelQuantI8>(
+        runtime, infini::ops::PerChannelQuantI8::DefaultConfig(dev),
+        activated, activated_i8, activated_scale);
+    auto activated_scale_1d = activated_scale->view({expanded});
+
+    auto expert_output = Tensor::empty(runtime, {expanded, hidden}, DataType::kBFloat16);
+    execution::submit<infini::ops::DeepseekV4MoeGroupedMatmul>(
+        runtime, grouped_cfg, expert_output, activated_i8, qw.w2_bank,
+        std::optional<Tensor>{qw.w2_scale_bank},
+        std::optional<Tensor>{activated_scale_1d}, group_list, int64_t{1});
+
+    auto combine_weights = Tensor::empty(runtime, {tokens, topk}, DataType::kBFloat16);
+    execution::submit<infini::ops::Cast>(
+        runtime, infini::ops::Cast::DefaultConfig(dev), topk_weights, combine_weights);
+    auto routed = Tensor::empty(runtime, {tokens, hidden}, DataType::kBFloat16);
+    execution::submit<infini::ops::DeepseekV4MoeTokenUnpermute>(
+        runtime, infini::ops::DeepseekV4MoeTokenUnpermute::DefaultConfig(dev),
+        routed, expert_output, expanded_row_idx, combine_weights);
+    if (tp_size_ > 1 && tp_comm_ != nullptr) {
+        engine::distributed::allreduce_(runtime, routed, routed, infinicclSum, tp_comm_);
+    }
+    return routed->view(shape);
 }
 
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward_ascend(
