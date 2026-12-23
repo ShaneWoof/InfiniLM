@@ -96,7 +96,8 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor>
 Qwen3MoeTopKRouter::forward_ascend(
     infinilm::runtime::Runtime &runtime,
-    const infinilm::runtime::Tensor &hidden_states) const {
+    const infinilm::runtime::Tensor &hidden_states,
+    bool weights_fp32) const {
     using namespace infinilm::runtime;
     validate_runtime(runtime, hidden_states, true);
     const size_t tokens = hidden_states->size(0);
@@ -104,7 +105,6 @@ Qwen3MoeTopKRouter::forward_ascend(
     const auto dtype = hidden_states->dtype();
     auto logits = Tensor::empty(runtime, {tokens, experts}, dtype);
     auto selected_weights = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, dtype);
-    auto weights = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, DataType::kFloat32);
     auto ids = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, DataType::kInt32);
     auto scratch = Tensor::empty(runtime, {tokens, experts}, DataType::kFloat32);
     infinilm::layers::linear::dense_projection(
@@ -114,6 +114,10 @@ Qwen3MoeTopKRouter::forward_ascend(
     infinilm::execution::submit<infini::ops::MoeGatingTopK>(
         runtime, infini::ops::MoeGatingTopK::DefaultConfig(device),
         logits, norm_topk_prob_, selected_weights, ids, scratch);
+    if (!weights_fp32) {
+        return {selected_weights, ids};
+    }
+    auto weights = Tensor::empty(runtime, {tokens, num_experts_per_tok_}, DataType::kFloat32);
     infinilm::execution::submit<infini::ops::Cast>(
         runtime, infini::ops::Cast::DefaultConfig(device), selected_weights, weights);
     return {weights, ids};
