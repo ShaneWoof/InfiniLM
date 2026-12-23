@@ -19,7 +19,8 @@ public:
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
     std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward_ascend(
         infinilm::runtime::Runtime &runtime,
-        const infinilm::runtime::Tensor &hidden_states) const;
+        const infinilm::runtime::Tensor &hidden_states,
+        bool weights_fp32 = true) const;
     void validate_runtime(infinilm::runtime::Runtime &runtime,
                           const infinilm::runtime::Tensor &hidden_states,
                           bool allow_graph = false) const;
