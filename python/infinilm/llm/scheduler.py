@@ -579,11 +579,10 @@ class Scheduler:
             # Prompt-heavy and long-output requests retain the original global
             # running cap. Only compact requests may prefill early and pause
             # before decode; larger admissions increase cache pressure.
+            request_blocks = 0
             if (
                 self.chunked_prefill_size is None
                 and req.num_computed_tokens == 0
-                and self.running_queue.sync_q.qsize() + len(scheduled_requests)
-                >= self.max_batch_size
             ):
                 request_blocks = (
                     req.get_prompt_length()
@@ -591,13 +590,22 @@ class Scheduler:
                     + self.block_size
                     - 1
                 ) // self.block_size
+            if (
+                self.chunked_prefill_size is None
+                and req.num_computed_tokens == 0
+                and self.running_queue.sync_q.qsize() + len(scheduled_requests)
+                >= self._kv_admission_cap(request_blocks)
+            ):
                 prompt_blocks = (
                     req.get_prompt_length() + self.block_size - 1
                 ) // self.block_size
                 prompt_heavy = prompt_blocks > 1
                 long_output = request_blocks > max(1, self.max_batch_size // 3)
                 if prompt_heavy:
-                    admission_target = self.max_batch_size
+                    # FM-9G-70B: long prompts must also respect the KV pool, otherwise
+                    # admitting max_batch_size requests can exhaust all blocks mid-decode
+                    # ("No available cache blocks" aborts the engine).
+                    admission_target = self._kv_admission_cap(request_blocks)
                 elif long_output:
                     usable_blocks = (
                         self.cache_manager.num_blocks
@@ -951,6 +959,18 @@ class Scheduler:
             if aligned > 0:
                 return aligned
         return size
+
+    def _kv_admission_cap(self, request_blocks):
+        """Upper bound on concurrently resident requests given the remaining KV pool
+        (FM-9G-70B: each 8k-context request needs 32 blocks; a 384-block pool cannot
+        hold 16 of them). Falls back to max_batch_size when the request fits in one
+        block or the pool is small."""
+        if request_blocks <= 1:
+            return self.max_batch_size
+        usable_blocks = (
+            self.cache_manager.num_blocks - self._kv_admission_reserve_blocks
+        )
+        return min(self.max_batch_size, max(1, usable_blocks // int(request_blocks)))
 
     def _schedule_running(self, scheduled_requests, seen_request_objects, limit):
         # Process Running queue (decode phase)

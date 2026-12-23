@@ -77,11 +77,27 @@ infinilm::runtime::Tensor CompressedTensors::forward(
                                        ? (nz_weight ? weight->size(0) * 32
                                                    : weight->size(1))
                                        : weight->size(0);
+        const size_t geom_cols = input_contiguous->size(input_contiguous->ndim() - 1);
         if (input_contiguous->ndim() == 0 ||
             (weight->ndim() != 2 && !nz_weight) ||
-            input_contiguous->size(input_contiguous->ndim() - 1) != in_features ||
+            (geom_cols != in_features &&
+             !(geom_cols < in_features && in_features - geom_cols < 32)) ||
             in_features == 0) {
             throw std::invalid_argument("W8A8 input and weight geometry differ");
+        }
+        // Zero-pad the input's last dim when the weight K was padded to a multiple of 32.
+        const size_t input_cols = input_contiguous->size(input_contiguous->ndim() - 1);
+        if (input_cols < in_features && in_features - input_cols < 32) {
+            auto padded_shape = input_contiguous->shape();
+            padded_shape.back() = in_features;
+            auto padded_input = infinilm::runtime::Tensor::empty(runtime, padded_shape, input_contiguous->dtype());
+            infinilm::execution::submit<infini::ops::Fill>(
+                runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+                infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                padded_input, 0.0, padded_input);
+            padded_input->narrow({{static_cast<int>(padded_shape.size()) - 1, 0, input_cols}})
+                ->copy_from(runtime, input_contiguous);
+            input_contiguous = padded_input;
         }
         auto output_shape = input_contiguous->shape();
         output_shape.back() = out_features;
@@ -379,10 +395,33 @@ infinilm::runtime::Tensor CompressedTensors::forward_quantized(
 std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, ParamsMap &params,
     bool pre_transpose, int) const {
+    runtime.assertOwnerThread();
+    // Zero-pad the reduction dimension (K) of the int8 weight to a multiple of 32.
+    // The Ascend per-token INT8 quant kernel requires cols % 32 == 0; dense MLPs whose
+    // intermediate_size / tp_size is not a multiple of 32 (e.g. FM-9G-70B: 29568 / 8 = 3696)
+    // would otherwise fail with "no active operator implementation". Zeros in K do not
+    // change the GEMM result nor the per-token scale.
+    {
+        auto pad_it = params.find("weight");
+        if (pad_it != params.end() && pad_it->second && pad_it->second->ndim() == 2 &&
+            pad_it->second->device() == runtime.device()) {
+            const size_t k = pad_it->second->size(1);
+            if (k % 32 != 0) {
+                const size_t n = pad_it->second->size(0);
+                const size_t k_pad = (k + 31) / 32 * 32;
+                auto padded = infinilm::runtime::Tensor::empty(runtime, {n, k_pad}, pad_it->second->dtype());
+                infinilm::execution::submit<infini::ops::Fill>(
+                    runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
+                    infini::ops::Fill::DefaultConfig(runtime.device().type()),
+                    padded, 0.0, padded);
+                padded->narrow({{1, 0, k}})->copy_from(runtime, pad_it->second);
+                pad_it->second = padded;
+            }
+        }
+    }
     if (!pre_transpose) {
         return nullptr;
     }
-    runtime.assertOwnerThread();
     if (runtime.graphCaptureState() !=
         infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
         throw std::logic_error("W8A8 pre_transpose requires inactive graph state");
@@ -399,7 +438,9 @@ std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loadi
     try {
         const auto output_channels = source->shape()[0];
         const auto input_channels = source->shape()[1];
-        const bool use_nz = false;
+        const char *nz_env = std::getenv("INFINILM_W8A8_DENSE_NZ");
+        const bool use_nz = nz_env != nullptr && std::string(nz_env) == "1"
+                            && input_channels % 16 == 0 && output_channels % 32 == 0;
         auto permuted = source->permute({1, 0});
         infinilm::runtime::Tensor pending;
         if (use_nz) {
@@ -437,12 +478,39 @@ std::vector<SplitParam> CompressedTensors::split_params(
     auto weight_it = params.find("weight");
     auto scale_it = params.find("weight_scale");
     auto bias_it = params.find("bias");
+    // After pre-transpose the int8 weight is stored as [K, N]; the fused gate/up
+    // split (narrow_dim == 0 on the logical [N, K] layout) must then address dim 1.
+    int weight_narrow_dim = narrow_dim;
+    if (weight_prepacked_ && weight_it->second && weight_it->second->ndim() == 2) {
+        if (narrow_dim != 0 && narrow_dim != 1) {
+            throw std::invalid_argument("prepacked W8A8 weight split dimension must be 0 or 1");
+        }
+        weight_narrow_dim = 1 - narrow_dim;
+    }
 
+    const bool nz_weight4 = weight_it->second && weight_it->second->ndim() == 4;
     for (const auto &s : splits) {
+        if (nz_weight4) {
+            // NZ weights are already the rank-local fused tensor; the gate/up split
+            // views are only needed for checkpoint binding before pre-transpose.
+            result.push_back({s.prefix + ".weight",
+                              infinilm::weights::Weight(weight_it->second, 0, tp_rank, tp_size, 1)});
+            result.push_back({s.prefix + ".weight_scale",
+                              infinilm::weights::Weight(
+                                  scale_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),
+                                  narrow_dim, tp_rank, tp_size, s.num_shards)});
+            if (bias_it != params.end()) {
+                result.push_back({s.prefix + ".bias",
+                                  infinilm::weights::Weight(
+                                      bias_it->second->narrow({{0, s.start, s.size}}),
+                                      0, tp_rank, tp_size, s.num_shards)});
+            }
+            continue;
+        }
         result.push_back({s.prefix + ".weight",
                           infinilm::weights::Weight(
-                              weight_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),
-                              narrow_dim, tp_rank, tp_size, s.num_shards)});
+                              weight_it->second->narrow({{static_cast<size_t>(weight_narrow_dim), s.start, s.size}}),
+                              weight_narrow_dim, tp_rank, tp_size, s.num_shards)});
         result.push_back({s.prefix + ".weight_scale",
                           infinilm::weights::Weight(
                               scale_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),
