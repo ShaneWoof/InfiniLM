@@ -7,6 +7,7 @@
 #include "execution/graph/graph_manager.hpp"
 
 #include <cstdint>
+#include <vector>
 #include <infini/rt.h>
 
 namespace infinilm::runtime {
@@ -57,7 +58,14 @@ public:
     std::shared_ptr<Memory> reinstantiateBlob(std::shared_ptr<Memory> blob);
     bool retainGraphMemory(const std::shared_ptr<Memory> &memory);
 
+    struct HostToDeviceCopy {
+        void *dst;
+        const void *src;
+        size_t size;
+    };
     void memcpyH2D(void *dst, const void *src, size_t size, bool async = true);
+    // Queue a batch of H2D copies under one DeviceGuard; caller synchronizes.
+    void memcpyH2DBatch(const std::vector<HostToDeviceCopy> &copies);
     void memcpyD2H(void *dst, const void *src, size_t size);
     void memcpyD2D(void *dst, const void *src, size_t size, bool async = true);
 

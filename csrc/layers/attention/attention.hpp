@@ -36,6 +36,16 @@ public:
         const infinilm::runtime::Tensor &hidden_states,
         infinilm::global_state::ForwardContext &forward_context) const;
 
+    infinilm::runtime::Tensor forward_quantized(
+        const infinilm::runtime::Tensor &positions,
+        const infinilm::runtime::Tensor &packed,
+        const infinilm::runtime::Tensor &scale,
+        infinilm::global_state::ForwardContext &forward_context) const;
+
+    bool supports_quantized_input() const {
+        return attention_backend_ == ::infinilm::backends::AttentionBackend::FLASH_ATTN;
+    }
+
     size_t layer_idx() const { return layer_idx_; }
     size_t num_heads() const { return num_attention_heads_; }
     size_t num_kv_heads() const { return num_key_value_heads_; }
@@ -50,6 +60,12 @@ private:
     infinilm::runtime::Tensor forward_paged_(const infinilm::runtime::Tensor &positions,
                                              const infinilm::runtime::Tensor &hidden_states,
                                              infinilm::global_state::ForwardContext &forward_context) const;
+
+    infinilm::runtime::Tensor forward_paged_quantized_(
+        const infinilm::runtime::Tensor &positions,
+        const infinilm::runtime::Tensor &packed,
+        const infinilm::runtime::Tensor &scale,
+        infinilm::global_state::ForwardContext &forward_context) const;
 
 protected:
     std::shared_ptr<infinilm::layers::linear::QKVParallelLinear> qkv_proj_;

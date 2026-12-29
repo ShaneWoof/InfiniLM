@@ -432,6 +432,36 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
     }
     if (!mrope_section_.has_value()) {
         if (cos_sin_cache_) {
+            const bool fast_ascend_rope =
+                runtime.device().type() == Device::Type::kAscend
+                && positions->ndim() == 1
+                && (q->ndim() == 2 || q->ndim() == 3)
+                && k->ndim() == q->ndim()
+                && q->size(0) == positions->numel()
+                && k->size(0) == positions->numel()
+                && q->is_contiguous() && k->is_contiguous()
+                && q->stride(q->ndim() - 1) == 1 && k->stride(k->ndim() - 1) == 1
+                && q_out->shape() == q->shape() && k_out->shape() == k->shape()
+                && q_out->is_contiguous() && k_out->is_contiguous()
+                && q_out->data() != q->data() && k_out->data() != k->data()
+                && (q->ndim() != 3 || q->size(q->ndim() - 1) == static_cast<infinilm::runtime::Size>(head_dim_));
+            if (fast_ascend_rope) {
+                const auto num_tokens = positions->numel();
+                const auto q_cols = q->numel() / num_tokens;
+                const auto k_cols = k->numel() / num_tokens;
+                auto q_in2 = q->ndim() == 2 ? q : q->view({num_tokens, q_cols});
+                auto k_in2 = k->ndim() == 2 ? k : k->view({num_tokens, k_cols});
+                auto q_out2 = q_out->view({num_tokens, q_cols});
+                auto k_out2 = k_out->view({num_tokens, k_cols});
+                execution::submit<infini::ops::RopeWithSinCosCache>(
+                    runtime, execution::RecordingPolicy::AllowHostReplay,
+                    infini::ops::RopeWithSinCosCache::DefaultConfig(runtime.device().type()),
+                    positions, q_in2, k_in2, cos_sin_cache_,
+                    static_cast<int64_t>(head_dim_),
+                    algo_ == Algo::GPT_NEOX, q_out2, k_out2);
+                INFINILM_TRACE_OP(RopeWithSinCosCache, q_out);
+                return {q_out, k_out};
+            }
             if (q_out->data() != q->data()) {
                 q_out->copy_from(runtime, q);
             }

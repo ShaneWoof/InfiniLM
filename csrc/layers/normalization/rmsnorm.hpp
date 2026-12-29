@@ -69,6 +69,9 @@ public:
      */
     void forward_inplace(Runtime &runtime, Tensor &x, Tensor &residual) const;
 
+    void forward_inplace_quant(Runtime &runtime, Tensor &x, Tensor &residual,
+                               const Tensor &packed, const Tensor &scale) const;
+
     // Module information
     size_t normalized_shape() const { return normalized_shape_; }
     double eps() const { return eps_; }

@@ -913,7 +913,11 @@ void RankWorker::thread_loop() {
                                         rank_info_.device.type() == infinilm::runtime::Device::Type::kAscend
                                         && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
                                         && model_json.value("model_type", std::string{}) == "qwen3_moe";
-                                    const auto lookup_device = paged_ascend_qwen
+                                    const bool fm9g_ascend =
+                                        rank_info_.device.type() == infinilm::runtime::Device::Type::kAscend
+                                        && attention_backend_ == backends::AttentionBackend::FLASH_ATTN
+                                        && model_json.value("model_type", std::string{}) == "fm9g7b";
+                                    const auto lookup_device = (paged_ascend_qwen || fm9g_ascend)
                                         ? infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu}
                                         : rank_info_.device;
                                     const auto lookup_input = effective_args.to_model_input(

@@ -223,6 +223,23 @@ QKVParallelLinear::forward_split_with_qk(infinilm::runtime::Runtime &runtime,
     return std::make_tuple(q_out, k_out, v_out, qk_out);
 }
 
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+           infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+QKVParallelLinear::forward_split_with_qk_quantized(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &packed,
+    const infinilm::runtime::Tensor &scale,
+    size_t batch, size_t seq_len) {
+    auto output = this->forward_quantized(runtime, packed, scale);
+    auto output_3d = output->view({batch, seq_len, output->size(1)});
+    auto q_out = output_3d->narrow({{2, 0, q_out_size_}});
+    auto k_out = output_3d->narrow({{2, q_out_size_, k_out_size_}});
+    auto v_out = output_3d->narrow({{2, q_out_size_ + k_out_size_, v_out_size_}});
+    auto qk_out = output_3d->narrow(
+        {{2, 0, q_out_size_ + k_out_size_}});
+    return std::make_tuple(q_out, k_out, v_out, qk_out);
+}
+
 bool QKVParallelLinear::has_q_bias() const { return q_bias_; }
 bool QKVParallelLinear::has_k_bias() const { return k_bias_; }
 bool QKVParallelLinear::has_v_bias() const { return v_bias_; }

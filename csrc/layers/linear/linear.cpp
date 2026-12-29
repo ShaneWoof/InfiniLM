@@ -1,5 +1,6 @@
 #include "linear.hpp"
 #include "dense.hpp"
+#include "../../engine/distributed/communication_group.hpp"
 #include "runtime/runtime.hpp"
 #include <stdexcept>
 
@@ -83,6 +84,18 @@ infinilm::runtime::Tensor RowParallelLinear::forward(infinilm::runtime::Runtime 
         return compute_linear_allreduce(runtime, input, communicator_);
     }
     return BaseLinear::forward(runtime, input);
+}
+
+infinilm::runtime::Tensor RowParallelLinear::forward_quantized(
+    infinilm::runtime::Runtime &runtime,
+    const infinilm::runtime::Tensor &packed,
+    const infinilm::runtime::Tensor &scale) const {
+    auto output = BaseLinear::forward_quantized(runtime, packed, scale);
+    if (tp_size_ > 1 && communicator_ != nullptr) {
+        infinilm::engine::distributed::allreduce_(
+            runtime, output, output, infinicclSum, communicator_);
+    }
+    return output;
 }
 
 } // namespace infinilm::nn

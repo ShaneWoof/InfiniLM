@@ -58,6 +58,11 @@ public:
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime, infinilm::runtime::Tensor &input) const;
 
+    infinilm::runtime::Tensor forward_quantized(
+        infinilm::runtime::Runtime &runtime,
+        const infinilm::runtime::Tensor &packed,
+        const infinilm::runtime::Tensor &scale) const;
+
 protected:
     infinilm::runtime::Size tp_rank_ = 0;
     infinilm::runtime::Size tp_size_ = 1;
