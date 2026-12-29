@@ -215,10 +215,22 @@ QKVParallelLinear::forward_split_with_qk(infinilm::runtime::Runtime &runtime,
                                          infinilm::runtime::Tensor &input) {
     auto output = this->forward(runtime, input);
 
-    auto q_out = output->narrow({{2, 0, q_out_size_}});
-    auto k_out = output->narrow({{2, q_out_size_, k_out_size_}});
-    auto v_out = output->narrow({{2, q_out_size_ + k_out_size_, v_out_size_}});
-    auto qk_out = output->narrow({{2, 0, q_out_size_ + k_out_size_}});
+    // Decode (1 token) slices of the packed QKV row are physically contiguous;
+    // expose compact contiguous strides so downstream RoPE/Scatter can take
+    // the no-copy path instead of materializing copies for the packed row stride.
+    const bool compact_qkv = output->ndim() == 3 && output->size(0) == 1 && output->size(1) == 1;
+    auto slice_qkv = [&](size_t start, size_t len) {
+        auto view = output->narrow({{2, start, len}});
+        if (compact_qkv) {
+            const auto stride = static_cast<std::ptrdiff_t>(len);
+            return view->as_strided({1, 1, len}, {stride, stride, 1});
+        }
+        return view;
+    };
+    auto q_out = slice_qkv(0, q_out_size_);
+    auto k_out = slice_qkv(q_out_size_, k_out_size_);
+    auto v_out = slice_qkv(q_out_size_ + k_out_size_, v_out_size_);
+    auto qk_out = slice_qkv(0, q_out_size_ + k_out_size_);
 
     return std::make_tuple(q_out, k_out, v_out, qk_out);
 }
@@ -232,11 +244,19 @@ QKVParallelLinear::forward_split_with_qk_quantized(
     size_t batch, size_t seq_len) {
     auto output = this->forward_quantized(runtime, packed, scale);
     auto output_3d = output->view({batch, seq_len, output->size(1)});
-    auto q_out = output_3d->narrow({{2, 0, q_out_size_}});
-    auto k_out = output_3d->narrow({{2, q_out_size_, k_out_size_}});
-    auto v_out = output_3d->narrow({{2, q_out_size_ + k_out_size_, v_out_size_}});
-    auto qk_out = output_3d->narrow(
-        {{2, 0, q_out_size_ + k_out_size_}});
+    const bool compact_qkv = batch == 1 && seq_len == 1;
+    auto slice_qkv = [&](size_t start, size_t len) {
+        auto view = output_3d->narrow({{2, start, len}});
+        if (compact_qkv) {
+            const auto stride = static_cast<std::ptrdiff_t>(len);
+            return view->as_strided({1, 1, len}, {stride, stride, 1});
+        }
+        return view;
+    };
+    auto q_out = slice_qkv(0, q_out_size_);
+    auto k_out = slice_qkv(q_out_size_, k_out_size_);
+    auto v_out = slice_qkv(q_out_size_ + k_out_size_, v_out_size_);
+    auto qk_out = slice_qkv(0, q_out_size_ + k_out_size_);
     return std::make_tuple(q_out, k_out, v_out, qk_out);
 }
 

@@ -432,25 +432,57 @@ std::pair<Tensor, Tensor> RoPE::forward(Runtime &runtime, Tensor q_out,
     }
     if (!mrope_section_.has_value()) {
         if (cos_sin_cache_) {
+            auto rope_row_view_ok = [&](const Tensor &t) {
+                if (t->ndim() != 2 && t->ndim() != 3) {
+                    return false;
+                }
+                if (t->stride(t->ndim() - 1) != 1) {
+                    return false;
+                }
+                if (t->ndim() == 3) {
+                    if (t->size(2) != static_cast<infinilm::runtime::Size>(head_dim_)
+                        || t->stride(1) != static_cast<infinilm::runtime::Stride>(t->size(2))
+                        || t->stride(0) < static_cast<infinilm::runtime::Stride>(t->size(1) * t->size(2))) {
+                        return false;
+                    }
+                } else if (t->stride(0) < static_cast<infinilm::runtime::Stride>(t->size(1))) {
+                    return false;
+                }
+                return t->size(0) > 0;
+            };
+            const bool allow_row_strided =
+                std::getenv("INFINILM_ROPE_ROW_STRIDED") != nullptr;
+            const bool row_views_ok = allow_row_strided
+                ? (rope_row_view_ok(q) && rope_row_view_ok(k))
+                : ((q->ndim() == 2 || q->ndim() == 3) && k->ndim() == q->ndim()
+                   && q->is_contiguous() && k->is_contiguous()
+                   && q->stride(q->ndim() - 1) == 1
+                   && k->stride(k->ndim() - 1) == 1
+                   && (q->ndim() != 3 || q->size(q->ndim() - 1) == static_cast<infinilm::runtime::Size>(head_dim_)));
             const bool fast_ascend_rope =
                 runtime.device().type() == Device::Type::kAscend
                 && positions->ndim() == 1
-                && (q->ndim() == 2 || q->ndim() == 3)
-                && k->ndim() == q->ndim()
+                && row_views_ok
+                && q->ndim() == k->ndim()
                 && q->size(0) == positions->numel()
                 && k->size(0) == positions->numel()
-                && q->is_contiguous() && k->is_contiguous()
-                && q->stride(q->ndim() - 1) == 1 && k->stride(k->ndim() - 1) == 1
                 && q_out->shape() == q->shape() && k_out->shape() == k->shape()
                 && q_out->is_contiguous() && k_out->is_contiguous()
-                && q_out->data() != q->data() && k_out->data() != k->data()
-                && (q->ndim() != 3 || q->size(q->ndim() - 1) == static_cast<infinilm::runtime::Size>(head_dim_));
+                && q_out->data() != q->data() && k_out->data() != k->data();
             if (fast_ascend_rope) {
                 const auto num_tokens = positions->numel();
                 const auto q_cols = q->numel() / num_tokens;
                 const auto k_cols = k->numel() / num_tokens;
-                auto q_in2 = q->ndim() == 2 ? q : q->view({num_tokens, q_cols});
-                auto k_in2 = k->ndim() == 2 ? k : k->view({num_tokens, k_cols});
+                auto row_view_2d = [&](const Tensor &t, size_t cols) {
+                    if (t->ndim() == 2) {
+                        return t;
+                    }
+                    return t->as_strided({num_tokens, cols},
+                                         {static_cast<infinilm::runtime::Stride>(t->stride(0)),
+                                          static_cast<infinilm::runtime::Stride>(1)});
+                };
+                auto q_in2 = row_view_2d(q, q_cols);
+                auto k_in2 = row_view_2d(k, k_cols);
                 auto q_out2 = q_out->view({num_tokens, q_cols});
                 auto k_out2 = k_out->view({num_tokens, k_cols});
                 execution::submit<infini::ops::RopeWithSinCosCache>(
