@@ -9,6 +9,23 @@
 #include "../../layers/common_modules.hpp"
 
 namespace infinilm::models::qwen3 {
+
+// Per-runtime shared buffers for the fused QKV RMSNorm+RoPE path. The RoPE
+// cosine/sine rows are gathered once per forward by layer 0 and reused by all
+// decoder layers; the negative-index tensor disables the PA_NZ cache writes.
+struct Qwen3RopeShared {
+    bool has_layer0{false};
+    size_t capacity{0};
+    size_t head_dim{0};
+    size_t kv_heads{0};
+    infinilm::runtime::DataType dtype{infinilm::runtime::DataType::kFloat32};
+    infinilm::runtime::Tensor cos;
+    infinilm::runtime::Tensor sin;
+    infinilm::runtime::Tensor zero_index;
+    infinilm::runtime::Tensor dummy_k_cache;
+    infinilm::runtime::Tensor dummy_v_cache;
+};
+
 class Qwen3Attention : public infinilm::weights::ModelWeights {
 public:
     Qwen3Attention(infinilm::runtime::Runtime &, std::shared_ptr<config::ModelConfig>, size_t,
@@ -67,6 +84,8 @@ protected:
     infinilm::runtime::Device device_;
     bool use_fused_qk_norm_{false};
     bool use_fused_qk_rms_norm_{false};
+    bool use_fused_qkv_rope_{false};
+    std::shared_ptr<Qwen3RopeShared> rope_shared_;
 
     // For off-line kv cache quantization
     infinilm::weights::Weight kv_cache_k_scale_;

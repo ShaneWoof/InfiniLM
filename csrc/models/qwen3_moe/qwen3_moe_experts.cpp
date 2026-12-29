@@ -6,6 +6,7 @@
 #include "../../config/model_config.hpp"
 #include "../../global_state/global_state.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
+#include "ascend_quant_expert_layout.hpp"
 #include "runtime/runtime.hpp"
 #include <stdexcept>
 
@@ -33,11 +34,19 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
 
         const bool ascend_ep = runtime.device().type() == infinilm::runtime::Device::Type::kAscend
                                && ep_config.backend != layers::moe::EPBackend::Disabled;
+        if (ascend_ep) {
+            const char *setting = std::getenv("INFINILM_ASCEND_EXPERT_SHARDS");
+            ascend_layout_ = ascend_expert_layout(
+                ep_config, num_experts_, intermediate_size, setting ? setting : "1");
+            if (ascend_layout_.shards > 1 && dtype != infinilm::runtime::DataType::kBFloat16) {
+                throw std::invalid_argument("Sharded Ascend experts require BF16");
+            }
+        }
         const auto placement = ascend_ep
-                                   ? layers::moe::make_expert_placement(ep_config, num_experts_)
+                                   ? ascend_layout_.placement
                                    : layers::moe::make_expert_placement({}, num_experts_);
-        const int shard_rank = ascend_ep ? 0 : tp_rank;
-        const int shard_count = ascend_ep ? 1 : tp_size_;
+        const int shard_rank = ascend_ep ? static_cast<int>(ascend_layout_.shard_rank) : tp_rank;
+        const int shard_count = ascend_ep ? static_cast<int>(ascend_layout_.shards) : tp_size_;
         ASSERT((num_experts_ > 0) && (num_experts_per_tok_ > 0) && (num_experts_per_tok_ <= num_experts_));
         ASSERT(intermediate_size % static_cast<size_t>(shard_count) == 0);
         intermediate_size_per_partition_ = intermediate_size / static_cast<size_t>(shard_count);
@@ -51,7 +60,19 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
             if (ascend_ep) {
                 throw std::invalid_argument("Qwen3MoE W8A8 requires --moe-ep-backend=disabled (TP expert sharding)");
             }
-            const size_t experts_count = num_experts_;
+            std::string_view shard_setting = "8";
+            if (const char *env = std::getenv("INFINILM_ASCEND_EXPERT_SHARDS")) {
+                shard_setting = env;
+            }
+            const auto layout = ascend_quant_expert_layout(
+                static_cast<size_t>(tp_rank), tp_size_, num_experts_, intermediate_size,
+                shard_setting);
+            local_expert_start_ = layout.placement.local_expert_start;
+            local_expert_count_ = layout.placement.local_num_experts;
+            expert_shard_rank_ = layout.shard_rank;
+            expert_shards_ = layout.shards;
+            intermediate_size_per_partition_ = intermediate_size / expert_shards_;
+            const size_t experts_count = local_expert_count_;
             const size_t hidden = hidden_size_;
             const size_t local_i = intermediate_size_per_partition_;
             q_w13_bank_ = infinilm::weights::Weight(
@@ -83,17 +104,17 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
                 auto w2_scale_expert = w2_scale_tensor->narrow({{0, expert, 1}})->squeeze(0);
                 auto down_scale_view = w2_scale_expert->view({hidden, 1});
 
-                const std::string prefix = std::to_string(expert) + ".";
+                const std::string prefix = std::to_string(local_expert_start_ + expert) + ".";
                 this->bind_weight(prefix + "gate_proj.weight",
-                    infinilm::weights::Weight(gate_view, 0, tp_rank, tp_size_));
+                    infinilm::weights::Weight(gate_view, 0, expert_shard_rank_, expert_shards_));
                 this->bind_weight(prefix + "gate_proj.weight_scale",
-                    infinilm::weights::Weight(gate_scale_view, 0, tp_rank, tp_size_));
+                    infinilm::weights::Weight(gate_scale_view, 0, expert_shard_rank_, expert_shards_));
                 this->bind_weight(prefix + "up_proj.weight",
-                    infinilm::weights::Weight(up_view, 0, tp_rank, tp_size_));
+                    infinilm::weights::Weight(up_view, 0, expert_shard_rank_, expert_shards_));
                 this->bind_weight(prefix + "up_proj.weight_scale",
-                    infinilm::weights::Weight(up_scale_view, 0, tp_rank, tp_size_));
+                    infinilm::weights::Weight(up_scale_view, 0, expert_shard_rank_, expert_shards_));
                 this->bind_weight(prefix + "down_proj.weight",
-                    infinilm::weights::Weight(down_view, 1, tp_rank, tp_size_));
+                    infinilm::weights::Weight(down_view, 1, expert_shard_rank_, expert_shards_));
                 this->bind_weight(prefix + "down_proj.weight_scale",
                     infinilm::weights::Weight(down_scale_view, -1, 0, 1));
             }
@@ -105,7 +126,14 @@ Qwen3MoeExperts::Qwen3MoeExperts(infinilm::runtime::Runtime &runtime, std::share
 
         w1_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, 2 * intermediate_size_per_partition_, hidden_size_}, dtype);
         this->bind_derived_weight("w1", w1_);
-        w2_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
+        if (ascend_layout_.shards >= 4) {
+            // Keep output channels contiguous for the narrow down projection.
+            auto packed = infinilm::runtime::Tensor::empty_parameter(
+                runtime, {placement.local_num_experts, intermediate_size_per_partition_, hidden_size_}, dtype);
+            w2_ = infinilm::weights::Weight(packed->permute({0, 2, 1}));
+        } else {
+            w2_ = infinilm::weights::Weight(runtime, {placement.local_num_experts, hidden_size_, intermediate_size_per_partition_}, dtype);
+        }
         this->bind_derived_weight("w2", w2_);
 
         for (size_t expert = 0; expert < placement.local_num_experts; ++expert) {
