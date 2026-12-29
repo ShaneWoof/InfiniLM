@@ -78,8 +78,12 @@ public:
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
                 const size_t ranks = static_cast<size_t>(rank_info.tp_size);
-                if (detail::use_qwen3_moe_parallel_io(*model_config, runtime, rank_info)
-                    && vocab_size % ranks == 0) {
+                const bool shard_lm_head =
+                    detail::use_qwen3_moe_parallel_io(*model_config, runtime, rank_info)
+                    || (runtime.device().type() == infinilm::runtime::Device::Type::kAscend
+                        && rank_info.tp_size > 1 && rank_info.comm
+                        && model_config->get<std::string>("model_type") == "fm9g7b");
+                if (shard_lm_head && vocab_size % ranks == 0) {
                     head_ranks_ = ranks;
                     head_comm_ = rank_info.comm;
                     auto quantization = std::make_shared<infinilm::quantization::NoneQuantization>(

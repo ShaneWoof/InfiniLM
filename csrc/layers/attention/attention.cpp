@@ -205,10 +205,6 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
     auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
     auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
-    // q and k are adjacent contiguous slices of the same buffer; RoPE them in
-    // one fused kernel launch (saves one AscendC launch per layer per step).
-    auto qk_reshaped = qk->view({seq_len, num_attention_heads_ + num_key_value_heads_, head_dim_});
-
     // 3. Prepare position_ids for RoPE
     auto pos_shape = position_ids->shape();
     infinilm::runtime::Tensor pos_ids_for_rope = position_ids;
@@ -221,14 +217,62 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
         throw std::runtime_error("Unexpected position_ids shape");
     }
 
-    rotary_emb_->forward(*forward_context.runtime, qk_reshaped, pos_ids_for_rope, true);
+    // Out-of-place RoPE writes contiguous rotated q/k buffers in one ACLNN
+    // call; on Ascend this uses aclnnRopeWithSinCosCache directly.
+    auto [q_rot, k_rot] = rotary_emb_->forward(
+        *forward_context.runtime, q_reshaped, k_reshaped, pos_ids_for_rope);
 
     // 5. Attn Backend calculate
-    auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);
+    auto attn_output = attn_->forward(q_rot, k_rot, v_reshaped, forward_context);
 
     // 6. Project output
     auto output = o_proj_->forward(*forward_context.runtime, attn_output);
     return output;
+}
+
+infinilm::runtime::Tensor Attention::forward_quantized(
+    const infinilm::runtime::Tensor &positions,
+    const infinilm::runtime::Tensor &packed,
+    const infinilm::runtime::Tensor &scale,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    if (!supports_quantized_input()) {
+        throw std::logic_error("Attention quantized input requires FLASH_ATTN backend");
+    }
+    return forward_paged_quantized_(positions, packed, scale, forward_context);
+}
+
+infinilm::runtime::Tensor Attention::forward_paged_quantized_(
+    const infinilm::runtime::Tensor &position_ids,
+    const infinilm::runtime::Tensor &packed,
+    const infinilm::runtime::Tensor &scale,
+    infinilm::global_state::ForwardContext &forward_context) const {
+    if (!forward_context.runtime) {
+        throw std::invalid_argument("attention forward requires its worker Runtime");
+    }
+    if (packed->ndim() != 2 || scale->ndim() != 2 ||
+        scale->size(0) != packed->size(0) || scale->size(1) != 1) {
+        throw std::invalid_argument("Attention quantized input geometry differs");
+    }
+    const size_t seq_len = packed->size(0);
+    auto [q, k, v, qk] =
+        qkv_proj_->forward_split_with_qk_quantized(
+            *forward_context.runtime, packed, scale, 1, seq_len);
+    auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
+    auto k_reshaped = k->view({seq_len, num_key_value_heads_, head_dim_});
+    auto v_reshaped = v->view({seq_len, num_key_value_heads_, head_dim_});
+
+    auto pos_shape = position_ids->shape();
+    infinilm::runtime::Tensor pos_ids_for_rope = position_ids;
+    if (pos_shape.size() == 2) {
+        auto pos_narrowed = position_ids->narrow({{0, 0, 1}});
+        pos_ids_for_rope = pos_narrowed->view({pos_shape[1]});
+    } else if (pos_shape.size() != 1) {
+        throw std::runtime_error("Unexpected position_ids shape");
+    }
+    auto [q_rot, k_rot] = rotary_emb_->forward(
+        *forward_context.runtime, q_reshaped, k_reshaped, pos_ids_for_rope);
+    auto attn_output = attn_->forward(q_rot, k_rot, v_reshaped, forward_context);
+    return o_proj_->forward(*forward_context.runtime, attn_output);
 }
 
 } // namespace infinilm::layers::attention

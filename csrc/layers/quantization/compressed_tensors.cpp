@@ -77,9 +77,11 @@ infinilm::runtime::Tensor CompressedTensors::forward(
                                        ? (nz_weight ? weight->size(0) * 32
                                                    : weight->size(1))
                                        : weight->size(0);
+        const size_t geom_cols = input_contiguous->size(input_contiguous->ndim() - 1);
         if (input_contiguous->ndim() == 0 ||
             (weight->ndim() != 2 && !nz_weight) ||
-            input_contiguous->size(input_contiguous->ndim() - 1) != in_features ||
+            (geom_cols != in_features &&
+             !(geom_cols < in_features && in_features - geom_cols < 32)) ||
             in_features == 0) {
             throw std::invalid_argument("W8A8 input and weight geometry differ");
         }
@@ -379,10 +381,10 @@ infinilm::runtime::Tensor CompressedTensors::forward_quantized(
 std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loading(
     infinilm::runtime::Runtime &runtime, ParamsMap &params,
     bool pre_transpose, int) const {
+    runtime.assertOwnerThread();
     if (!pre_transpose) {
         return nullptr;
     }
-    runtime.assertOwnerThread();
     if (runtime.graphCaptureState() !=
         infinilm::execution::graph::GraphManager::CaptureState::kInactive) {
         throw std::logic_error("W8A8 pre_transpose requires inactive graph state");
@@ -399,7 +401,9 @@ std::shared_ptr<BaseQuantization> CompressedTensors::process_weights_after_loadi
     try {
         const auto output_channels = source->shape()[0];
         const auto input_channels = source->shape()[1];
-        const bool use_nz = false;
+        const char *nz_env = std::getenv("INFINILM_W8A8_DENSE_NZ");
+        const bool use_nz = nz_env != nullptr && std::string(nz_env) == "1"
+                            && input_channels % 16 == 0 && output_channels % 32 == 0;
         auto permuted = source->permute({1, 0});
         infinilm::runtime::Tensor pending;
         if (use_nz) {
@@ -437,12 +441,39 @@ std::vector<SplitParam> CompressedTensors::split_params(
     auto weight_it = params.find("weight");
     auto scale_it = params.find("weight_scale");
     auto bias_it = params.find("bias");
+    // After pre-transpose the int8 weight is stored as [K, N]; the fused gate/up
+    // split (narrow_dim == 0 on the logical [N, K] layout) must then address dim 1.
+    int weight_narrow_dim = narrow_dim;
+    if (weight_prepacked_ && weight_it->second && weight_it->second->ndim() == 2) {
+        if (narrow_dim != 0 && narrow_dim != 1) {
+            throw std::invalid_argument("prepacked W8A8 weight split dimension must be 0 or 1");
+        }
+        weight_narrow_dim = 1 - narrow_dim;
+    }
 
+    const bool nz_weight4 = weight_it->second && weight_it->second->ndim() == 4;
     for (const auto &s : splits) {
+        if (nz_weight4) {
+            // NZ weights are already the rank-local fused tensor; the gate/up split
+            // views are only needed for checkpoint binding before pre-transpose.
+            result.push_back({s.prefix + ".weight",
+                              infinilm::weights::Weight(weight_it->second, 0, tp_rank, tp_size, 1)});
+            result.push_back({s.prefix + ".weight_scale",
+                              infinilm::weights::Weight(
+                                  scale_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),
+                                  narrow_dim, tp_rank, tp_size, s.num_shards)});
+            if (bias_it != params.end()) {
+                result.push_back({s.prefix + ".bias",
+                                  infinilm::weights::Weight(
+                                      bias_it->second->narrow({{0, s.start, s.size}}),
+                                      0, tp_rank, tp_size, s.num_shards)});
+            }
+            continue;
+        }
         result.push_back({s.prefix + ".weight",
                           infinilm::weights::Weight(
-                              weight_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),
-                              narrow_dim, tp_rank, tp_size, s.num_shards)});
+                              weight_it->second->narrow({{static_cast<size_t>(weight_narrow_dim), s.start, s.size}}),
+                              weight_narrow_dim, tp_rank, tp_size, s.num_shards)});
         result.push_back({s.prefix + ".weight_scale",
                           infinilm::weights::Weight(
                               scale_it->second->narrow({{static_cast<size_t>(narrow_dim), s.start, s.size}}),

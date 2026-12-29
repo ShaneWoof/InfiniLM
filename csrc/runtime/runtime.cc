@@ -369,6 +369,39 @@ void Runtime::memcpyH2D(void *dst, const void *src, size_t size, bool async) {
     }
 }
 
+void Runtime::memcpyH2DBatch(
+    const std::vector<HostToDeviceCopy> &copies) {
+    try {
+        if (copies.empty()) return;
+        infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};
+        if (device_.type() == Device::Type::kCpu) {
+            for (const auto &copy : copies) {
+                INFINILM_CHECK_ERROR(infini::rt::runtime::Memcpy(
+                    copy.dst, copy.src, copy.size,
+                    infini::rt::runtime::kMemcpyHostToDevice));
+            }
+            return;
+        }
+        const auto current_stream = stream();
+        for (const auto &copy : copies) {
+            auto h2d_status = infini::rt::runtime::MemcpyAsync(
+                copy.dst, copy.src, copy.size,
+                infini::rt::runtime::kMemcpyHostToDevice, current_stream);
+            if (h2d_status != infini::rt::runtime::kSuccess) {
+                std::fprintf(stderr,
+                             "H2D_BATCH_FAIL size=%zu dst=%p src=%p stream=%p status=%d\n",
+                             copy.size, copy.dst, copy.src,
+                             static_cast<void *>(current_stream),
+                             static_cast<int>(h2d_status));
+            }
+            INFINILM_CHECK_ERROR(h2d_status);
+        }
+    } catch (...) {
+        drainBeforeHostCopyUnwind();
+        throw;
+    }
+}
+
 void Runtime::memcpyD2H(void *dst, const void *src, size_t size) {
     try {
         infini::rt::DeviceGuard device_guard{device_.type(), device_.index(), true};

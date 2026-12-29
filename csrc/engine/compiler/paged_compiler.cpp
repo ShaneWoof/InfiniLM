@@ -6,6 +6,7 @@
 #include "runtime/utils.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -309,29 +310,66 @@ void PagedCompiler::compile() {
                                      size_t logical_bound) {
             InfinilmModel::Input input;
             input.logical_kv_upper_bound = logical_bound;
-            input.input_ids = infinilm::runtime::Tensor::empty(runtime_, {1, b}, infinilm::runtime::DataType::kInt64);
-            input.position_ids = infinilm::runtime::Tensor::empty(
-                runtime_,
-                position_id_axes > 1
-                    ? std::vector<size_t>{position_id_axes, b}
-                    : std::vector<size_t>{b},
+            // Pack the seven per-token metadata tensors into one device
+            // allocation so each replay refreshes them with one host->device
+            // copy instead of seven serialized CANN copies per rank.
+            auto align64 = [](size_t x) { return (x + 63) & ~size_t{63}; };
+            size_t off = 0;
+            const size_t off_input_ids = off;
+            off = align64(off + b * sizeof(int64_t));
+            const size_t off_position_ids = off;
+            off = align64(off + sizeof(int64_t) *
+                                   (position_id_axes > 1 ? position_id_axes * b : b));
+            const size_t off_past_lengths = off;
+            off = align64(off + b * sizeof(int32_t));
+            const size_t off_total_lengths = off;
+            off = align64(off + b * sizeof(int32_t));
+            const size_t off_input_offsets = off;
+            off = align64(off + (b + 1) * sizeof(int32_t));
+            const size_t off_cu_seqlens = off;
+            off = align64(off + (b + 1) * sizeof(int32_t));
+            const size_t off_slot_mapping = off;
+            off = align64(off + b * sizeof(int64_t));
+            auto packed_holder = std::make_shared<infinilm::runtime::Tensor>(
+                infinilm::runtime::Tensor::empty(
+                    runtime_, {off / sizeof(int64_t)},
+                    infinilm::runtime::DataType::kInt64));
+            std::shared_ptr<void> packed_owner(packed_holder, packed_holder.get());
+            auto *packed_base =
+                static_cast<std::byte *>((*packed_holder)->data());
+            auto make_packed = [&](size_t byte_off,
+                                   const std::vector<size_t> &shape,
+                                   infinilm::runtime::DataType dtype) {
+                return infinilm::runtime::Tensor::from_blob(
+                    packed_base + byte_off, shape, dtype, runtime_.device(),
+                    packed_owner);
+            };
+            input.input_ids = make_packed(
+                off_input_ids, {1, b}, infinilm::runtime::DataType::kInt64);
+            input.position_ids = make_packed(
+                off_position_ids,
+                position_id_axes > 1 ? std::vector<size_t>{position_id_axes, b}
+                                     : std::vector<size_t>{b},
                 infinilm::runtime::DataType::kInt64);
-            input.past_sequence_lengths = infinilm::runtime::Tensor::empty(
-                runtime_, {b}, infinilm::runtime::DataType::kInt32);
-            input.total_sequence_lengths = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt32);
+            input.past_sequence_lengths = make_packed(
+                off_past_lengths, {b}, infinilm::runtime::DataType::kInt32);
+            input.total_sequence_lengths = make_packed(
+                off_total_lengths, {b}, infinilm::runtime::DataType::kInt32);
             runtime_.setDeviceMemory(input.input_ids.value()->data(), 0, input.input_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.position_ids.value()->data(), 0, input.position_ids.value()->nbytes());
             runtime_.setDeviceMemory(input.past_sequence_lengths.value()->data(), 0, input.past_sequence_lengths.value()->nbytes());
             runtime_.setDeviceMemory(input.total_sequence_lengths.value()->data(), 0, input.total_sequence_lengths.value()->nbytes());
             std::vector<int32_t> total_sequence_lengths_vec(b, 1);
             runtime_.memcpyH2D(input.total_sequence_lengths.value()->data(), total_sequence_lengths_vec.data(), b * sizeof(int32_t), false);
-            input.input_offsets = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
+            input.input_offsets = make_packed(
+                off_input_offsets, {b + 1}, infinilm::runtime::DataType::kInt32);
             std::vector<int32_t> input_offsets_vec(b + 1, 0);
             for (size_t i = 0; i <= b; i++) {
                 input_offsets_vec[i] = i;
             }
             runtime_.memcpyH2D(input.input_offsets.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
-            input.cu_seqlens = infinilm::runtime::Tensor::empty(runtime_, {b + 1}, infinilm::runtime::DataType::kInt32);
+            input.cu_seqlens = make_packed(
+                off_cu_seqlens, {b + 1}, infinilm::runtime::DataType::kInt32);
             runtime_.memcpyH2D(input.cu_seqlens.value()->data(), input_offsets_vec.data(), (b + 1) * sizeof(int32_t), false);
             input.block_tables = block_tables_holder->as_strided(
                 {b, block_per_req},
@@ -352,7 +390,8 @@ void PagedCompiler::compile() {
                 input.state128_block_tables = candidate_state128_holder->as_strided(
                     {b, state128_width}, {static_cast<ptrdiff_t>(state128_width), 1});
             }
-            input.slot_mapping = infinilm::runtime::Tensor::empty(runtime_, {b}, infinilm::runtime::DataType::kInt64);
+            input.slot_mapping = make_packed(
+                off_slot_mapping, {b}, infinilm::runtime::DataType::kInt64);
             initialize_paged_prepare_metadata(
                 runtime_, input.block_tables.value(), input.slot_mapping.value(),
                 nblocks, paged_config->block_size());
@@ -760,15 +799,73 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
     // Basic graph inputs always change on decode and must be refreshed.
 
     // Refresh captured graph inputs before replay.
-    // Always refresh scalar and packed-length graph inputs.
+    // Collect all contiguous CPU->device metadata copies into one batch so a
+    // single DeviceGuard covers them; syncStream runs once before returning.
+    std::vector<infinilm::runtime::Runtime::HostToDeviceCopy> h2d_batch;
+    auto refresh_input = [&](infinilm::runtime::Tensor target,
+                             const infinilm::runtime::Tensor &source) {
+        if (source && target
+            && source->device().type() == infinilm::runtime::Device::Type::kCpu
+            && target->device().type() != infinilm::runtime::Device::Type::kCpu
+            && source->is_contiguous() && target->is_contiguous()) {
+            h2d_batch.push_back({target->data(), source->data(), source->nbytes()});
+        } else {
+            target->copy_from(runtime_, source);
+        }
+    };
+    // Refresh the seven packed metadata tensors with one H2D copy.
+    thread_local std::vector<uint8_t> packed_host;
     {
-        graph_input.input_ids.value()->copy_from(runtime_, input.input_ids.value());
-        graph_input.position_ids.value()->copy_from(runtime_, input.position_ids.value());
-        graph_input.past_sequence_lengths.value()->copy_from(
-            runtime_, input.past_sequence_lengths.value());
-        graph_input.total_sequence_lengths.value()->copy_from(runtime_, input.total_sequence_lengths.value());
-        graph_input.input_offsets.value()->copy_from(runtime_, input.input_offsets.value());
-        graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
+        const std::pair<infinilm::runtime::Tensor *, const infinilm::runtime::Tensor *>
+            packed_inputs[]{
+                {&graph_input.input_ids.value(), &input.input_ids.value()},
+                {&graph_input.position_ids.value(), &input.position_ids.value()},
+                {&graph_input.past_sequence_lengths.value(),
+                 &input.past_sequence_lengths.value()},
+                {&graph_input.total_sequence_lengths.value(),
+                 &input.total_sequence_lengths.value()},
+                {&graph_input.input_offsets.value(), &input.input_offsets.value()},
+                {&graph_input.cu_seqlens.value(), &input.cu_seqlens.value()},
+                {&graph_input.slot_mapping.value(), &input.slot_mapping.value()},
+            };
+        bool can_pack = true;
+        for (const auto &[target, source] : packed_inputs) {
+            const auto &src = *source;
+            const auto &dst = *target;
+            if (!src || !dst
+                || src->device().type() != infinilm::runtime::Device::Type::kCpu
+                || dst->device().type() == infinilm::runtime::Device::Type::kCpu
+                || !src->is_contiguous() || !dst->is_contiguous()) {
+                can_pack = false;
+                break;
+            }
+        }
+        if (can_pack) {
+            auto *packed_base = static_cast<std::byte *>(
+                graph_input.input_ids.value()->data());
+            size_t packed_size = 0;
+            for (const auto &[target, source] : packed_inputs) {
+                const auto &src = *source;
+                const auto &dst = *target;
+                const auto off = static_cast<size_t>(
+                    static_cast<const std::byte *>(dst->data()) - static_cast<const std::byte *>(packed_base));
+                packed_size = std::max(packed_size, off + src->nbytes());
+            }
+            packed_host.resize(packed_size);
+            for (const auto &[target, source] : packed_inputs) {
+                const auto &src = *source;
+                const auto &dst = *target;
+                const auto off = static_cast<size_t>(
+                    static_cast<const std::byte *>(dst->data()) - static_cast<const std::byte *>(packed_base));
+                std::memcpy(packed_host.data() + off, src->data(),
+                            src->nbytes());
+            }
+            h2d_batch.push_back({packed_base, packed_host.data(), packed_size});
+        } else {
+            for (const auto &[target, source] : packed_inputs) {
+                refresh_input(*target, *source);
+            }
+        }
     }
     // Basic graph inputs are refreshed above.
     // All graph-owned tables and metadata are refreshed below.
@@ -785,13 +882,23 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             required_pages * sizeof(int32_t),
             false);
     } else {
-        // Initialize only the active graph rows to -1, then overwrite the
-        // runtime logical region. Avoid clearing the full preallocated holder
-        // on every decode token.
-        runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
-                                      graph_block_tables->nbytes(), runtime_.stream());
-        graph_block_tables->narrow({{1, 0, block_per_req}})
-            ->copy_from(runtime_, runtime_block_tables);
+        auto active_table = graph_block_tables->narrow({{1, 0, block_per_req}});
+        if (runtime_block_tables->device().type() ==
+                infinilm::runtime::Device::Type::kCpu &&
+            runtime_block_tables->is_contiguous() &&
+            active_table->is_contiguous()) {
+            // Full-width runtime table: single async copy, no -1 prefill.
+            h2d_batch.push_back({active_table->data(),
+                                 runtime_block_tables->data(),
+                                 runtime_block_tables->nbytes()});
+        } else {
+            // Initialize only the active graph rows to -1, then overwrite the
+            // runtime logical region.
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
+                                          graph_block_tables->nbytes(),
+                                          runtime_.stream());
+            active_table->copy_from(runtime_, runtime_block_tables);
+        }
     }
     }
     auto copy_v4_block_table = [this](
@@ -819,7 +926,11 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             input.state128_block_tables.value());
     }
     // All captured tables have been refreshed.
-    graph_input.slot_mapping.value()->copy_from(runtime_, input.slot_mapping.value());
+    if (!h2d_batch.empty()) {
+        // All copies are on the same stream as the following graph replay;
+        // packed_host is thread_local and stays alive until the next step.
+        runtime_.memcpyH2DBatch(h2d_batch);
+    }
 
     {
     const auto replay_key_length =

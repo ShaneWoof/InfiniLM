@@ -59,6 +59,13 @@ public:
     forward_split_with_qk(infinilm::runtime::Runtime &runtime,
                           infinilm::runtime::Tensor &input);
 
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor,
+               infinilm::runtime::Tensor, infinilm::runtime::Tensor>
+    forward_split_with_qk_quantized(infinilm::runtime::Runtime &runtime,
+                                    const infinilm::runtime::Tensor &packed,
+                                    const infinilm::runtime::Tensor &scale,
+                                    size_t batch, size_t seq_len);
+
     bool has_q_bias() const;
     bool has_k_bias() const;
     bool has_v_bias() const;
